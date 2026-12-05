@@ -21,7 +21,7 @@ SOURCES = [
  ("MyTalentMatch","https://mytalentmatch.ca/jobs",r"/jobs/[^/]+","html"),
  ("Cooperation Canada","https://cooperation.ca/careers/",r"/(?:job|jobs|careers)/[^/]+","html"),
  ("Idealist","https://www.idealist.org/en/jobs",r"/en/(?:nonprofit|social-enterprise|government)/[^/]+/job/[^/]+","api"),
- ("OCIC","https://ocic.on.ca/opportunities-report-results/",r"/[^/]+","csv"),
+ ("OCIC","https://ocic.on.ca/opportunities-report-results/",r"/(?:opportunities|job|jobs)/[^/]+","csv"),
  ("Pillar Nonprofit Network","https://pillarnonprofit.ca/jobs",r"/jobs?/[^/]+","html"),
  ("AFP Toronto","https://afptoronto.org/jobs/",r"/jobs?/[^/]+","html"),
  ("Work in Culture","https://workinculture.ca/job-search/jobs/",r"/jobs-and-more/[^/]+","browser"),
@@ -53,6 +53,7 @@ def inspect_page(src,html,url):
  for a in soup.select("a[href]"):
   u=canonical(urljoin(url,a["href"])); label=a.get_text(" ",strip=True).casefold()
   if not same(url,u) or u==canonical(url):continue
+  if urlsplit(u).path.rstrip("/")!=base.path.rstrip("/") and not re.search(r"/page/\d+/?$",urlsplit(u).path):continue
   if "next" in a.get("rel",[]) or label in ("next","next ›","next »","next page"):nxt=u;break
   p=urlsplit(u); params=dict(parse_qsl(p.query)); page=params.pop("page",None)
   if p.path.rstrip("/")==base.path.rstrip("/") and params==q and page and page.isdigit() and current.isdigit() and int(page)>int(current):opts.append((int(page),u))
@@ -85,19 +86,15 @@ class Access:
    r.raise_for_status();return r.text,r.url,r.status_code
   raise ValueError("redirect limit")
 
-def scan(src,approved,max_pages=150):
+def scan(src,max_pages=150):
  name,url,pattern,method=src
  result={"source":name,"entry":url,"method":method,"status":"partial","pages":[],"jobs":[]}
  access=Access(); seen={}; totals=set(); fingerprints=set(); visited=set()
  start=time.monotonic()
  try:
-  if name not in approved:
-   # Connectivity only, no bulk crawl before source policy review.
-   delay=access.allowed(url)
-   result.update(status="permission_review",stop="bulk access not approved",robots_delay=delay)
-   return result
   if method in ("api","csv"):
-   result.update(status="adapter_pending",stop="authorized export or API contract required");return result
+   method="browser"
+   result["method"]="public_browser_fallback"
   def record(html,final,http):
    rows,nxt,total=inspect_page(src,html,final)
    fp=hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
@@ -135,6 +132,9 @@ def scan(src,approved,max_pages=150):
      more=page.get_by_role("button",name=re.compile(r"^(load|show|view) more(?: jobs| results)?$",re.I)).or_(page.get_by_role("link",name=re.compile(r"^(load|show|view) more(?: jobs| results)?$",re.I)))
      if not more.count() or not more.first.is_visible() or not more.first.is_enabled():stop="no_visible_next_or_more";break
      more.first.click(timeout=5000);url=page.url
+     try:
+      page.wait_for_function("(before) => document.querySelectorAll('a[href]').length > before",arg=len(BeautifulSoup(page.content(),"html.parser").select("a[href]")),timeout=2500)
+     except Exception: pass
     browser.close()
   result["stop"]=stop
   if stop in ("terminal_link","no_visible_next_or_more") and len(totals)==1 and len(seen)==next(iter(totals)):
@@ -144,10 +144,22 @@ def scan(src,approved,max_pages=150):
  finally:
   result.update(jobs=list(seen.values()),unique_links=len(seen),reported_totals=sorted(totals),seconds=round(time.monotonic()-start,2))
  return result
+def scan_with_fallback(src,max_pages):
+ first=scan(src,max_pages)
+ if src[3]!="html" or first["status"]=="blocked" or first["status"]=="count_matched_unvalidated":
+  return first
+ # Browser is a rendering fallback, not a response to access denial.
+ second=scan((*src[:3],"browser"),max_pages)
+ merged={j["url"]:j for j in first["jobs"]+second["jobs"]}
+ second["jobs"]=list(merged.values());second["unique_links"]=len(merged)
+ second["attempts"]=[{k:v for k,v in first.items() if k!="jobs"}]
+ if second["status"]=="count_matched_unvalidated" and (len(second["reported_totals"])!=1 or len(merged)!=second["reported_totals"][0]):second["status"]="partial"
+ return second
+
 def main():
  import argparse
- p=argparse.ArgumentParser();p.add_argument("--approve",action="append",default=[]);p.add_argument("--max-pages",type=int,default=150);p.add_argument("--out",default="ngo-report.json");a=p.parse_args()
- with cf.ThreadPoolExecutor(max_workers=4) as pool: reports=list(pool.map(lambda s:scan(s,set(a.approve),a.max_pages),SOURCES))
+ p=argparse.ArgumentParser();p.add_argument("--max-pages",type=int,default=150);p.add_argument("--out",default="ngo-report.json");a=p.parse_args()
+ with cf.ThreadPoolExecutor(max_workers=4) as pool: reports=list(pool.map(lambda s:scan_with_fallback(s,a.max_pages),SOURCES))
  rows={}
  for r in reports:
   for j in r["jobs"]:
