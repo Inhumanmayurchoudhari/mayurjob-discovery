@@ -27,7 +27,8 @@ SOURCES = [
  ("AFP Toronto","https://afptoronto.org/jobs/",r"/jobs?/[^/]+","html"),
  ("Work in Culture","https://workinculture.ca/job-search/jobs/",r"/jobs-and-more/[^/]+","browser"),
 ]
-UA="MayurJob-NGO-Inventory-Pilot/0.2"
+CHECKPOINT_DIR=None
+UA="MayurJob-NGO-Inventory-Pilot/0.3"
 TRACK={"utm_source","utm_medium","utm_campaign","utm_content","utm_term","gh_src","fbclid","gclid"}
 def host(u): return (urlsplit(u).hostname or "").removeprefix("www.")
 def canonical(u):
@@ -103,6 +104,12 @@ def scan(src,max_pages=150):
    result["pages"].append(dict(url=final,http=http,rows=len(rows),new=new,reported_total=total,fingerprint=fp))
    if total is not None:totals.add(total)
    repeated=fp in fingerprints;fingerprints.add(fp);seen.update(rows)
+   if CHECKPOINT_DIR:
+    target=Path(CHECKPOINT_DIR)/f"{method}-checkpoint.json"
+    temp=target.with_suffix(".tmp")
+    temp.write_text(json.dumps({**result,"status":"partial","stop":"running_checkpoint","jobs":list(seen.values()),"unique_links":len(seen),"reported_totals":sorted(totals)},indent=2),encoding="utf-8")
+    temp.replace(target)
+    print(json.dumps({"source":name,"phase":method,"page":len(result["pages"]),"unique_links":len(seen),"reported_totals":sorted(totals),"new":new}),flush=True)
    return nxt,new,repeated,bool(rows)
   stop="page_limit"
   if method=="html":
@@ -131,6 +138,8 @@ def scan(src,max_pages=150):
      if nxt:
       url=nxt;continue
      more=page.get_by_role("button",name=re.compile(r"^(load|show|view) more(?: jobs| results| listings)?$",re.I)).or_(page.get_by_role("link",name=re.compile(r"^(load|show|view) more(?: jobs| results| listings)?$",re.I)))
+     if name=="Connect Nonprofit Jobs":
+      more=page.locator("a.load_more_jobs:visible, button.load_more_jobs:visible").or_(more)
      if not more.count() or not more.first.is_visible() or not more.first.is_enabled():stop="no_visible_next_or_more";break
      before=set(inspect_page(src,page.content(),page.url)[0])
      more.first.click(timeout=5000);url=page.url
@@ -171,7 +180,7 @@ def scan_with_fallback(src,max_pages):
    merged.update(feed);first["jobs"]=list(merged.values());first["unique_links"]=len(merged)
    if first["status"]=="count_matched_unvalidated" and first["reported_totals"]!=[len(merged)]:first["status"]="partial"
   except Exception as e:first["feed_error"]=str(e)
- if src[3]!="html" or first["status"]=="blocked" or first["status"]=="count_matched_unvalidated":
+ if src[3]!="html" or first["status"]=="blocked" or first["status"]=="count_matched_unvalidated" or (first.get("stop")=="terminal_link" and first.get("unique_links",0)>0 and not first.get("reported_totals") and src[0] in {"CauseJobs","Crawford Connect","Cooperation Canada","Pillar Nonprofit Network","AFP Toronto"}):
   return first
  # Browser is a rendering fallback, not a response to access denial.
  second=scan((*src[:3],"browser"),max_pages)
@@ -201,4 +210,12 @@ def main():
  payload={"timestamp":datetime.now(timezone.utc).isoformat(),"source_reports":reports,"unique_url_candidates":len(rows),"candidates":list(rows.values()),"warning":"Provisional selectors; no geographic completeness or active vacancy guarantee. No personalized data."}
  Path(a.out).write_text(json.dumps(payload,indent=2),encoding="utf-8")
  print(json.dumps([{k:r.get(k) for k in ("source","status","stop","unique_links","reported_totals","error","seconds")} for r in reports],indent=2))
+def run_single(index,out,max_pages):
+ global CHECKPOINT_DIR
+ dest=Path(out);dest.mkdir(parents=True,exist_ok=True);CHECKPOINT_DIR=str(dest)
+ src=SOURCES[index]
+ report=scan_with_fallback(src,max_pages)
+ (dest/"final.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+ print(json.dumps({k:report.get(k) for k in ("source","status","stop","unique_links","reported_totals","error","seconds")}),flush=True)
+
 if __name__=="__main__":main()
