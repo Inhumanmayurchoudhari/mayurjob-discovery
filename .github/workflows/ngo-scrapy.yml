@@ -1,0 +1,38 @@
+name: Existing Scrapy engine test
+on:
+  push:
+    branches: [ngo-scrapy-engine-test]
+    paths: ['ngo_existing/**','.github/workflows/ngo-scrapy.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ngo-scrapy-test
+  cancel-in-progress: true
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        board: [SettlementAtWork, Pillar, PFC, CauseJobs, CooperationCanada, CrawfordConnect, MyTalentMatch, AFPToronto]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'Scrapy>=2.13,<3'
+      - name: Run stock Scrapy engine
+        env:
+          BOARD: ${{ matrix.board }}
+        run: |
+          mkdir -p results
+          scrapy runspider ngo_existing/scrapy_inventory.py -a "board=$BOARD" -O results/inventory.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scrapy-${{ matrix.board }}
+          path: results/
+          retention-days: 1
