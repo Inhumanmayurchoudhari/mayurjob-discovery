@@ -1,0 +1,91 @@
+name: NGO inventory v2 targeted validation
+on:
+  push:
+    branches: [ngo-inventory-v2]
+    paths: ['ngo_existing/structured_inventory.py','ngo_existing/inventory_ledger.py','.github/workflows/ngo-inventory-v2.yml']
+  workflow_dispatch:
+    inputs:
+      baseline_run:
+        description: Prior consolidated acceptance run containing ngo-acceptance-report
+        default: '47555937299'
+        required: true
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ngo-inventory-v2
+  cancel-in-progress: true
+jobs:
+  routes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [ConnectFeed, MyTalentMatchFeed, OCIC]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'Scrapy>=2.13,<3' 'feedparser>=6,<7'
+      - name: Test structured parsing
+        run: |
+          python - <<'PY'
+          from scrapy.http import HtmlResponse
+          from ngo_existing.structured_inventory import parse_feed, parse_table, wp_url
+          data=b'<rss version="2.0"><channel><title>Jobs</title><link>https://example.org</link><description>Jobs</description><item><title>Manager</title><link>https://example.org/job/1</link></item></channel></rss>'
+          rows,count=parse_feed(data,"https://example.org/")
+          assert count==1 and rows[0]["title_hint"]=="Manager"
+          try: parse_feed(b"<html>error</html>","https://example.org/")
+          except ValueError: pass
+          else: raise AssertionError("HTML accepted as feed")
+          page=HtmlResponse(url="https://ocic.on.ca/opportunities/",body=b'<table><tr><td><a href="/opportunity/manager/">Manager</a></td><td>NGO</td><td>Toronto</td><td>Senior</td><td>Employment</td><td>12/10/2026</td></tr></table>',encoding="utf-8")
+          rows,count=parse_table(page)
+          assert count==1 and rows[0]["location"]=="Toronto"
+          assert "paged=2" in wp_url("https://connectjobs.ca/",2)
+          print("Structured adapter fixtures passed")
+          PY
+      - name: Run targeted source probe
+        env:
+          ROUTE: ${{ matrix.route }}
+        run: |
+          mkdir -p results
+          set +e
+          timeout --kill-after=5s 220s scrapy runspider ngo_existing/structured_inventory.py -a "board=$ROUTE" -O results/inventory.jsonl > results/crawl.log 2>&1
+          rc=$?
+          echo "$rc" > results/exit-code.txt
+          tail -n 45 results/crawl.log
+          if test -f results/inventory.jsonl; then grep '"kind": "diagnostic"' results/inventory.jsonl || true; fi
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: route-${{ matrix.route }}
+          path: results/
+          retention-days: 7
+  reconcile:
+    needs: routes
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ngo-acceptance-report
+          path: baseline
+          run-id: ${{ inputs.baseline_run || '47555937299' }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: route-*
+          path: probes
+      - run: |
+          python ngo_existing/inventory_ledger.py --self-test
+          python ngo_existing/inventory_ledger.py --baseline baseline/acceptance-report.json --probes probes --out combined
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ngo-v2-inventory-ledger
+          path: combined/
+          retention-days: 30
