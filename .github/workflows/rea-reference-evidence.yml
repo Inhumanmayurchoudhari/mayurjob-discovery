@@ -1,0 +1,77 @@
+name: REA reference evidence only
+on:
+  push:
+    branches: [ngo-reference-product-poc]
+    paths: ['.github/workflows/rea-reference-evidence.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reference-observation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Observe public reference page with actual REA CLI
+        run: |
+          set -e
+          CHROME=$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')
+          "$CHROME" --headless --no-sandbox --disable-dev-shm-usage --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir="$RUNNER_TEMP/rea-reference" https://govjobsgta.com/ > "$RUNNER_TEMP/chrome.log" 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:9222/json/list > "$RUNNER_TEMP/targets.json" && break; sleep 1; done
+          TARGET=$(python -c 'import json,sys; print(next(x["id"] for x in json.load(open(sys.argv[1])) if x.get("type")=="page" and x.get("url","").startswith("https://govjobsgta.com/")))' "$RUNNER_TEMP/targets.json")
+          npx --yes rea-agents@7.0.0 list-browser-targets http://127.0.0.1:9222 --json > "$RUNNER_TEMP/rea-targets.json"
+          npx --yes rea-agents@7.0.0 inspect-web-page http://127.0.0.1:9222 "$TARGET" --observation-ms 3000 --include-json-body-shapes --json > "$RUNNER_TEMP/rea-observation.json"
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          r=json.loads((Path(os.environ["RUNNER_TEMP"])/"rea-observation.json").read_text())
+          print("REA CLI produced JSON:",isinstance(r,dict))
+          print("Top-level evidence fields:",list(r) if isinstance(r,dict) else type(r).__name__)
+          # Record structural evidence only. Do not export third-party content,
+          # credentials, query values, response bodies, or software.
+          import re
+          from urllib.parse import urlsplit
+          from collections import Counter
+          paths=Counter(); signals=[]; resources=set()
+          def visit(v,path=()):
+              if isinstance(v,dict):
+                  for k,x in v.items():
+                      p=path+(str(k),)
+                      paths[".".join(p)]+=1
+                      if isinstance(x,(int,float,bool)) or x is None:
+                          if re.search(r"count|status|duration|length|observed|complete|supported",str(k),re.I) and len(signals)<150:
+                              signals.append({"field":".".join(p),"value":x})
+                      elif isinstance(x,str) and str(k).lower() in {"url","requesturl","request_url","resourceurl","resource_url"}:
+                          try:
+                              u=urlsplit(x)
+                              if u.scheme in ("http","https") and u.hostname:
+                                  resources.add((u.hostname, u.path.rsplit(".",1)[-1] if re.search(r"\.(js|css|png|svg|woff2?|json|html)$",u.path,re.I) else "(other)",str(path[-1]) if path else ""))
+                          except ValueError:pass
+                      visit(x,p)
+              elif isinstance(v,list):
+                  for x in v[:500]:visit(x,path+("[]",))
+          visit(r)
+          result={"fields":dict(paths),"numeric_signals":signals,"resource_classes":sorted(resources),"summary_type":type(r.get("summary")).__name__,"delivery_type":type(r.get("delivery")).__name__}
+          # The public client cannot attest to private ingestion implementation.
+          print("REA_STRUCTURAL_EVIDENCE",json.dumps(result,ensure_ascii=True))
+          Path("evidence").mkdir(exist_ok=True)
+          Path("evidence/structural-report.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
+          if isinstance(r,dict) and (r.get("error") or r.get("ok") is False):
+              raise SystemExit("REA reported an error")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rea-structural-evidence
+          path: evidence/
+          retention-days: 7
