@@ -4,11 +4,6 @@ on:
     branches: [ngo-pilot-benchmark]
     paths: ['ngo_pilot/**', '.github/workflows/ngo-pilot.yml']
   workflow_dispatch:
-    inputs:
-      approved_sources:
-        description: 'Comma-separated exact names of sources whose bulk access terms have been reviewed'
-        required: false
-        default: ''
 permissions:
   contents: read
 jobs:
@@ -23,16 +18,7 @@ jobs:
       - run: pip install requests beautifulsoup4 playwright
       - run: python -m playwright install --with-deps chromium
       - name: Run read-only inventory probe
-        env:
-          APPROVED: ${{ inputs.approved_sources }}
-        run: |
-          python - <<'PY'
-          import os, subprocess, sys
-          args=[sys.executable,'ngo_pilot/benchmark.py','--out','ngo-report.json']
-          for source in os.environ.get('APPROVED','').split(','):
-              if source.strip(): args.extend(['--approve',source.strip()])
-          subprocess.run(args,check=True)
-          PY
+        run: python ngo_pilot/benchmark.py --out ngo-report.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
