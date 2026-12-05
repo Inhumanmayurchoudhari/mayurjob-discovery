@@ -3,6 +3,7 @@ import concurrent.futures as cf, hashlib, json, re, time, urllib.robotparser
 from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qsl, urlencode
 from pathlib import Path
 from datetime import datetime, timezone
+from xml.etree import ElementTree as ET
 import requests
 from bs4 import BeautifulSoup
 
@@ -46,7 +47,7 @@ def inspect_page(src,html,url):
    if label and same(url,u) and re.search(pattern,urlsplit(u).path,re.I) and u!=canonical(url):
     rows.setdefault(u,{"url":u,"title_hint":label,"source":name})
  text=(scope or soup).get_text(" ",strip=True)
- m=re.search(r"showing\s+\d+\s*[-–]\s*\d+\s+of\s+([\d,]+)|([\d,]+)\s+(?:matching jobs|regular jobs|jobs found|live jobs|positions found)",text,re.I)
+ m=re.search(r"showing\s+\d+\s*[-–]\s*\d+\s+of\s+([\d,]+)|showing\s+([\d,]+)\s+jobs\b|([\d,]+)\s+(?:matching jobs|regular jobs|jobs found|live jobs|positions found)|([\d,]+)\s+(?:full time\s+)?jobs\s+in\b",text,re.I)
  total=int(next(x for x in m.groups() if x).replace(",","")) if m else None
  nxt=None; opts=[]
  base=urlsplit(url); q=dict(parse_qsl(base.query)); current=q.pop("page","1")
@@ -129,12 +130,16 @@ def scan(src,max_pages=150):
      if repeat:stop="repeated_page";break
      if nxt:
       url=nxt;continue
-     more=page.get_by_role("button",name=re.compile(r"^(load|show|view) more(?: jobs| results)?$",re.I)).or_(page.get_by_role("link",name=re.compile(r"^(load|show|view) more(?: jobs| results)?$",re.I)))
+     more=page.get_by_role("button",name=re.compile(r"^(load|show|view) more(?: jobs| results| listings)?$",re.I)).or_(page.get_by_role("link",name=re.compile(r"^(load|show|view) more(?: jobs| results| listings)?$",re.I)))
      if not more.count() or not more.first.is_visible() or not more.first.is_enabled():stop="no_visible_next_or_more";break
+     before=set(inspect_page(src,page.content(),page.url)[0])
      more.first.click(timeout=5000);url=page.url
-     try:
-      page.wait_for_function("(before) => document.querySelectorAll('a[href]').length > before",arg=len(BeautifulSoup(page.content(),"html.parser").select("a[href]")),timeout=2500)
-     except Exception: pass
+     # Wait for new actual listing links, not incidental navigation anchors.
+     for _ in range(20):
+      page.wait_for_timeout(500)
+      if set(inspect_page(src,page.content(),page.url)[0])-before:break
+     else:
+      stop="load_more_no_new_jobs";break
     browser.close()
   result["stop"]=stop
   if stop in ("terminal_link","no_visible_next_or_more") and len(totals)==1 and len(seen)==next(iter(totals)):
@@ -144,8 +149,28 @@ def scan(src,max_pages=150):
  finally:
   result.update(jobs=list(seen.values()),unique_links=len(seen),reported_totals=sorted(totals),seconds=round(time.monotonic()-start,2))
  return result
+def parse_feed(xml,url):
+ root=ET.fromstring(xml)
+ rows={}
+ for item in root.findall(".//item")+root.findall(".//{*}entry"):
+  link=item.find("{*}link");title=item.find("{*}title")
+  if link is None or title is None:continue
+  u=canonical(urljoin(url,link.get("href") or link.text or ""))
+  if same(url,u) and urlsplit(u).path.startswith("/jobs/"):
+   rows[u]={"url":u,"title_hint":" ".join(title.itertext()).strip(),"source":"MyTalentMatch"}
+ return rows
+
 def scan_with_fallback(src,max_pages):
  first=scan(src,max_pages)
+ if src[0]=="MyTalentMatch" and first["status"]!="blocked":
+  try:
+   xml,url,http=Access().get("https://mytalentmatch.ca/rss/jobs")
+   feed=parse_feed(xml,url)
+   first["feed_scope_only"]={"url":url,"http":http,"unique_links":len(feed)}
+   merged={j["url"]:j for j in first["jobs"]}
+   merged.update(feed);first["jobs"]=list(merged.values());first["unique_links"]=len(merged)
+   if first["status"]=="count_matched_unvalidated" and first["reported_totals"]!=[len(merged)]:first["status"]="partial"
+  except Exception as e:first["feed_error"]=str(e)
  if src[3]!="html" or first["status"]=="blocked" or first["status"]=="count_matched_unvalidated":
   return first
  # Browser is a rendering fallback, not a response to access denial.
@@ -159,7 +184,15 @@ def scan_with_fallback(src,max_pages):
 def main():
  import argparse
  p=argparse.ArgumentParser();p.add_argument("--max-pages",type=int,default=150);p.add_argument("--out",default="ngo-report.json");a=p.parse_args()
- with cf.ThreadPoolExecutor(max_workers=4) as pool: reports=list(pool.map(lambda s:scan_with_fallback(s,a.max_pages),SOURCES))
+ reports=[]
+ with cf.ThreadPoolExecutor(max_workers=4) as pool:
+  futures={pool.submit(scan_with_fallback,s,a.max_pages):s[0] for s in SOURCES}
+  for future in cf.as_completed(futures):
+   try:r=future.result()
+   except Exception as e:r={"source":futures[future],"status":"partial","error":str(e),"jobs":[],"pages":[],"unique_links":0}
+   reports.append(r)
+   print(json.dumps({k:r.get(k) for k in ("source","status","stop","unique_links","reported_totals","error","seconds","feed_scope_only","feed_error")}),flush=True)
+   Path(a.out).write_text(json.dumps({"source_reports":reports,"status":"running","completed_sources":len(reports)},indent=2),encoding="utf-8")
  rows={}
  for r in reports:
   for j in r["jobs"]:
