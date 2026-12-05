@@ -1,0 +1,77 @@
+name: NGO consolidated acceptance
+on:
+  push:
+    branches: [ngo-consolidated-acceptance]
+    paths: ['ngo_existing/**','.github/workflows/ngo-acceptance.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ngo-consolidated-acceptance
+  cancel-in-progress: true
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - {board: CharityVillage, engine: held}
+          - {board: Workful, engine: held}
+          - {board: WorkInNonProfits, engine: held}
+          - {board: Connect, engine: browser}
+          - {board: SettlementAtWork, engine: scrapy}
+          - {board: CSI, engine: browser}
+          - {board: FastForward, engine: held}
+          - {board: PFC, engine: scrapy}
+          - {board: KCI, engine: fallback}
+          - {board: CrawfordConnect, engine: scrapy}
+          - {board: CauseJobs, engine: scrapy}
+          - {board: MyTalentMatch, engine: scrapy}
+          - {board: CooperationCanada, engine: fallback}
+          - {board: Idealist, engine: held}
+          - {board: OCIC, engine: held}
+          - {board: Pillar, engine: scrapy}
+          - {board: AFPToronto, engine: scrapy}
+          - {board: WorkInCulture, engine: scrapy}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python ngo_existing/acceptance.py --self-test
+      - if: matrix.engine != 'held'
+        run: pip install 'Scrapy>=2.13,<3' 'scrapy-playwright>=0.0.40,<1'
+      - if: matrix.engine == 'browser'
+        run: python -m playwright install --with-deps chromium
+      - name: Run selected existing adapter
+        env:
+          BOARD: ${{ matrix.board }}
+        run: python -u ngo_existing/acceptance.py --board "$BOARD" --out results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: source-${{ matrix.board }}
+          path: results/
+          retention-days: 1
+  aggregate:
+    needs: source
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: source-*
+          path: reports
+      - run: |
+          python ngo_existing/acceptance.py --aggregate reports --out combined
+          cat combined/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ngo-acceptance-report
+          path: combined/
+          retention-days: 1
