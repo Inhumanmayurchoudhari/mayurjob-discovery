@@ -1,0 +1,159 @@
+"""Read-only pilot: public listing inventory; no personal profile or package generation."""
+import concurrent.futures as cf, hashlib, json, re, time, urllib.robotparser
+from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qsl, urlencode
+from pathlib import Path
+from datetime import datetime, timezone
+import requests
+from bs4 import BeautifulSoup
+
+SOURCES = [
+ ("CharityVillage","https://www.charityvillage.com/jobs/canada",r"/job/[^/]+","html"),
+ ("Workful","https://workful.ca/jobs/in/ontario/social-services-nonprofit",r"/jobs/(?!in/)[^/]+","html"),
+ ("WorkInNonProfits","https://workinnonprofits.ca/jobs/list-by/region/6/ontario",r"^/jobs/view/\d+(?:/|$)","html"),
+ ("Connect Nonprofit Jobs","https://connectjobs.ca/job-listings/",r"/job/[^/]+","browser"),
+ ("SettlementAtWork","https://settlementatwork.org/en/jobs-rfps",r"/en/(?:job|jobs|jobs-rfps)/[^/]+","html"),
+ ("Centre for Social Innovation","https://socialinnovation.org/where-change-happens/jobs/",r"/job_auto/[^/]+","browser"),
+ ("Fast Forward","https://jobs.ffwd.org/jobs",r"/companies/[^/]+/jobs/[^/]+","browser"),
+ ("Philanthropic Foundations Canada","https://pfc.ca/members/job-board/",r"/jobs?/[^/]+","html"),
+ ("KCI Talent","https://kciphilanthropy.com/kci-talent/",r"/[^/]+\.pdf$","html"),
+ ("Crawford Connect","https://crawfordconnect.com/job-openings/",r"/job-posting/[^/]+","html"),
+ ("CauseJobs","https://www.causejobs.com/jobs",r"/job/[^/]+","html"),
+ ("MyTalentMatch","https://mytalentmatch.ca/jobs",r"/jobs/[^/]+","html"),
+ ("Cooperation Canada","https://cooperation.ca/careers/",r"/(?:job|jobs|careers)/[^/]+","html"),
+ ("Idealist","https://www.idealist.org/en/jobs",r"/en/(?:nonprofit|social-enterprise|government)/[^/]+/job/[^/]+","api"),
+ ("OCIC","https://ocic.on.ca/opportunities-report-results/",r"/[^/]+","csv"),
+ ("Pillar Nonprofit Network","https://pillarnonprofit.ca/jobs",r"/jobs?/[^/]+","html"),
+ ("AFP Toronto","https://afptoronto.org/jobs/",r"/jobs?/[^/]+","html"),
+ ("Work in Culture","https://workinculture.ca/job-search/jobs/",r"/jobs-and-more/[^/]+","browser"),
+]
+UA="MayurJob-NGO-Inventory-Pilot/0.2"
+TRACK={"utm_source","utm_medium","utm_campaign","utm_content","utm_term","gh_src","fbclid","gclid"}
+def host(u): return (urlsplit(u).hostname or "").removeprefix("www.")
+def canonical(u):
+ p=urlsplit(u)
+ return urlunsplit((p.scheme,p.netloc,p.path.rstrip("/") or "/",urlencode(sorted((k,v) for k,v in parse_qsl(p.query,keep_blank_values=True) if k.lower() not in TRACK)),""))
+def same(a,b): return urlsplit(b).scheme=="https" and host(a)==host(b)
+def inspect_page(src,html,url):
+ name,_,pattern,_=src
+ soup=BeautifulSoup(html,"html.parser")
+ heading=soup.title.get_text(" ",strip=True) if soup.title else ""
+ if re.search(r"just a moment|access denied|verify you are human|one moment, please",heading,re.I): raise PermissionError("access challenge")
+ scope=(soup.select_one("ul.job_listings") if name=="Connect Nonprofit Jobs" else (soup.select_one("main") or soup))
+ rows={}
+ if scope:
+  for a in scope.select("a[href]"):
+   u=canonical(urljoin(url,a["href"])); label=a.get_text(" ",strip=True)
+   if label and same(url,u) and re.search(pattern,urlsplit(u).path,re.I) and u!=canonical(url):
+    rows.setdefault(u,{"url":u,"title_hint":label,"source":name})
+ text=(scope or soup).get_text(" ",strip=True)
+ m=re.search(r"showing\s+\d+\s*[-–]\s*\d+\s+of\s+([\d,]+)|([\d,]+)\s+(?:matching jobs|regular jobs|jobs found|live jobs|positions found)",text,re.I)
+ total=int(next(x for x in m.groups() if x).replace(",","")) if m else None
+ nxt=None; opts=[]
+ base=urlsplit(url); q=dict(parse_qsl(base.query)); current=q.pop("page","1")
+ for a in soup.select("a[href]"):
+  u=canonical(urljoin(url,a["href"])); label=a.get_text(" ",strip=True).casefold()
+  if not same(url,u) or u==canonical(url):continue
+  if "next" in a.get("rel",[]) or label in ("next","next ›","next »","next page"):nxt=u;break
+  p=urlsplit(u); params=dict(parse_qsl(p.query)); page=params.pop("page",None)
+  if p.path.rstrip("/")==base.path.rstrip("/") and params==q and page and page.isdigit() and current.isdigit() and int(page)>int(current):opts.append((int(page),u))
+ if not nxt and opts:nxt=min(opts)[1]
+ return rows,nxt,total
+
+class Access:
+ def __init__(self):self.session=requests.Session();self.session.headers["User-Agent"]=UA;self.robots={}
+ def allowed(self,url):
+  p=urlsplit(url); origin=f"{p.scheme}://{p.netloc}"
+  if origin not in self.robots:
+   r=self.session.get(origin+"/robots.txt",timeout=15,allow_redirects=False)
+   if r.status_code==404:self.robots[origin]=None
+   elif r.status_code==200:
+    rp=urllib.robotparser.RobotFileParser();rp.parse(r.text.splitlines());self.robots[origin]=rp
+   else:raise PermissionError(f"robots unavailable HTTP {r.status_code}")
+  rp=self.robots[origin]
+  if rp and not rp.can_fetch(UA,url):raise PermissionError("robots disallows")
+  return max(2,(rp.crawl_delay(UA) or rp.crawl_delay("*") or 0) if rp else 0)
+ def get(self,url):
+  orig=url
+  for i in range(5):
+   time.sleep(self.allowed(url))
+   r=self.session.get(url,timeout=25,allow_redirects=False)
+   if r.is_redirect:
+    url=urljoin(url,r.headers["Location"])
+    if not same(orig,url):raise PermissionError("cross-host redirect")
+    continue
+   if r.status_code in (401,403,429):raise PermissionError(f"HTTP {r.status_code}")
+   r.raise_for_status();return r.text,r.url,r.status_code
+  raise ValueError("redirect limit")
+
+def scan(src,approved,max_pages=150):
+ name,url,pattern,method=src
+ result={"source":name,"entry":url,"method":method,"status":"partial","pages":[],"jobs":[]}
+ access=Access(); seen={}; totals=set(); fingerprints=set(); visited=set()
+ start=time.monotonic()
+ try:
+  if name not in approved:
+   # Connectivity only, no bulk crawl before source policy review.
+   delay=access.allowed(url)
+   result.update(status="permission_review",stop="bulk access not approved",robots_delay=delay)
+   return result
+  if method in ("api","csv"):
+   result.update(status="adapter_pending",stop="authorized export or API contract required");return result
+  def record(html,final,http):
+   rows,nxt,total=inspect_page(src,html,final)
+   fp=hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
+   new=len(set(rows)-set(seen))
+   result["pages"].append(dict(url=final,http=http,rows=len(rows),new=new,reported_total=total,fingerprint=fp))
+   if total is not None:totals.add(total)
+   repeated=fp in fingerprints;fingerprints.add(fp);seen.update(rows)
+   return nxt,new,repeated,bool(rows)
+  stop="page_limit"
+  if method=="html":
+   for i in range(max_pages):
+    if canonical(url) in visited:stop="repeated_url";break
+    visited.add(canonical(url))
+    html,final,http=access.get(url);nxt,new,repeat,nonempty=record(html,final,http)
+    if not nonempty:stop="no_matching_links";break
+    if repeat:stop="repeated_page";break
+    if not nxt:stop="terminal_link";break
+    url=nxt
+  else:
+   from playwright.sync_api import sync_playwright
+   with sync_playwright() as pw:
+    browser=pw.chromium.launch(headless=True)
+    page=browser.new_page(user_agent=UA)
+    # No stealth, proxy rotation, CAPTCHA bypass or login automation.
+    page.route("**/*",lambda route: route.abort() if route.request.is_navigation_request() and not same(src[1],route.request.url) else route.continue_())
+    for i in range(max_pages):
+     time.sleep(access.allowed(url))
+     response=page.goto(url,wait_until="domcontentloaded",timeout=30000) if i==0 or canonical(page.url)!=canonical(url) else None
+     if response and response.status>=400:raise PermissionError(f"HTTP {response.status}")
+     page.wait_for_timeout(1500)
+     nxt,new,repeat,nonempty=record(page.content(),page.url,response.status if response else None)
+     if repeat:stop="repeated_page";break
+     if nxt:
+      url=nxt;continue
+     more=page.get_by_role("button",name=re.compile(r"^(load|show|view) more(?: jobs| results)?$",re.I)).or_(page.get_by_role("link",name=re.compile(r"^(load|show|view) more(?: jobs| results)?$",re.I)))
+     if not more.count() or not more.first.is_visible() or not more.first.is_enabled():stop="no_visible_next_or_more";break
+     more.first.click(timeout=5000);url=page.url
+    browser.close()
+  result["stop"]=stop
+  if stop in ("terminal_link","no_visible_next_or_more") and len(totals)==1 and len(seen)==next(iter(totals)):
+   result["status"]="count_matched_unvalidated"
+ except Exception as e:
+  result.update(stop="request_or_parse_error",error=str(e),status="blocked" if isinstance(e,PermissionError) else "partial")
+ finally:
+  result.update(jobs=list(seen.values()),unique_links=len(seen),reported_totals=sorted(totals),seconds=round(time.monotonic()-start,2))
+ return result
+def main():
+ import argparse
+ p=argparse.ArgumentParser();p.add_argument("--approve",action="append",default=[]);p.add_argument("--max-pages",type=int,default=150);p.add_argument("--out",default="ngo-report.json");a=p.parse_args()
+ with cf.ThreadPoolExecutor(max_workers=4) as pool: reports=list(pool.map(lambda s:scan(s,set(a.approve),a.max_pages),SOURCES))
+ rows={}
+ for r in reports:
+  for j in r["jobs"]:
+   row=rows.setdefault(j["url"],{"url":j["url"],"title_hint":j["title_hint"],"sources":[]})
+   row["sources"].append(j["source"])
+ payload={"timestamp":datetime.now(timezone.utc).isoformat(),"source_reports":reports,"unique_url_candidates":len(rows),"candidates":list(rows.values()),"warning":"Provisional selectors; no geographic completeness or active vacancy guarantee. No personalized data."}
+ Path(a.out).write_text(json.dumps(payload,indent=2),encoding="utf-8")
+ print(json.dumps([{k:r.get(k) for k in ("source","status","stop","unique_links","reported_totals","error","seconds")} for r in reports],indent=2))
+if __name__=="__main__":main()
