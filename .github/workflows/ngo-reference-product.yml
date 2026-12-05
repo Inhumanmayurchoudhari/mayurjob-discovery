@@ -1,0 +1,99 @@
+name: NGO reference product proof
+on:
+  push:
+    branches: [ngo-reference-product-poc]
+    paths: ['ngo_existing/reference_product.py','.github/workflows/ngo-reference-product.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reference-observation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Observe public reference page with actual REA CLI
+        run: |
+          set -e
+          CHROME=$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')
+          "$CHROME" --headless --no-sandbox --disable-dev-shm-usage --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir="$RUNNER_TEMP/rea-reference" https://govjobsgta.com/ > "$RUNNER_TEMP/chrome.log" 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:9222/json/list > "$RUNNER_TEMP/targets.json" && break; sleep 1; done
+          TARGET=$(python -c 'import json,sys; print(next(x["id"] for x in json.load(open(sys.argv[1])) if x.get("type")=="page" and x.get("url","").startswith("https://govjobsgta.com/")))' "$RUNNER_TEMP/targets.json")
+          npx --yes rea-agents@7.0.0 list-browser-targets http://127.0.0.1:9222 --json > "$RUNNER_TEMP/rea-targets.json"
+          npx --yes rea-agents@7.0.0 inspect-web-page http://127.0.0.1:9222 "$TARGET" --observation-ms 3000 --include-json-body-shapes --json > "$RUNNER_TEMP/rea-observation.json"
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          r=json.loads((Path(os.environ["RUNNER_TEMP"])/"rea-observation.json").read_text())
+          print("REA CLI produced JSON:",isinstance(r,dict))
+          print("Top-level evidence fields:",list(r) if isinstance(r,dict) else type(r).__name__)
+          # No third-party code, page text or response bodies exported.
+          if isinstance(r,dict) and (r.get("error") or r.get("ok") is False):
+              raise SystemExit("REA reported an error")
+          PY
+  product:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ngo-acceptance-report
+          path: baseline
+          run-id: '47555937299'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build independent inventory product
+        run: python ngo_existing/reference_product.py --baseline baseline/acceptance-report.json --out product
+      - run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Verify filters, counts, responsive page and no extra sources
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          d=json.loads(Path("product/inventory.json").read_text())
+          assert len(d["sources"])==18
+          assert d["coverage_certified"] is False
+          assert d["rows"]
+          assert all(not (r.get("url") or "").startswith("https://govjobsgta.com") for r in d["rows"])
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              page=b.new_page(viewport={"width":1280,"height":900})
+              errors=[]
+              page.on("pageerror",lambda e: errors.append(str(e)))
+              page.goto(Path("product/index.html").resolve().as_uri())
+              assert page.locator("#health tr").count()==18
+              assert page.locator("#jobs article").count()==len(d["rows"])
+              for source in ("CSI","KCI","Idealist"):
+                  page.locator("#source").select_option(source)
+                  assert page.locator("#jobs article").count()==sum(source in r["sources"] for r in d["rows"])
+              page.locator("#source").select_option("")
+              page.locator("#query").fill("manager")
+              assert page.locator("#jobs article").count()==sum("manager" in r["title"].lower() for r in d["rows"])
+              page.set_viewport_size({"width":390,"height":844})
+              assert page.locator("body").evaluate("(el)=>el.scrollWidth <= window.innerWidth")
+              assert not errors,errors
+              b.close()
+          print("Product smoke tests passed: 18 sources, count, three source filters, keyword search, mobile, no JS errors")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ngo-reference-product
+          path: product/
+          retention-days: 7
