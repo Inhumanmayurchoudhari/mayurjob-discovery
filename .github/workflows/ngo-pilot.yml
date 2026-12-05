@@ -1,15 +1,42 @@
-name: NGO inventory benchmark
+name: NGO source workers
 on:
   push:
-    branches: [ngo-pilot-benchmark]
+    branches: [ngo-source-workers]
     paths: ['ngo_pilot/**', '.github/workflows/ngo-pilot.yml']
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ngo-source-workers-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  benchmark:
+  source:
+    name: ${{ matrix.source.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        source:
+          - {index: 0, name: CharityVillage}
+          - {index: 1, name: Workful}
+          - {index: 2, name: WorkInNonProfits}
+          - {index: 3, name: Connect-Nonprofit-Jobs}
+          - {index: 4, name: SettlementAtWork}
+          - {index: 5, name: Centre-for-Social-Innovation}
+          - {index: 6, name: Fast-Forward}
+          - {index: 7, name: Philanthropic-Foundations-Canada}
+          - {index: 8, name: KCI-Talent}
+          - {index: 9, name: Crawford-Connect}
+          - {index: 10, name: CauseJobs}
+          - {index: 11, name: MyTalentMatch}
+          - {index: 12, name: Cooperation-Canada}
+          - {index: 13, name: Idealist}
+          - {index: 14, name: OCIC}
+          - {index: 15, name: Pillar-Nonprofit-Network}
+          - {index: 16, name: AFP-Toronto}
+          - {index: 17, name: Work-in-Culture}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,11 +44,20 @@ jobs:
           python-version: '3.12'
       - run: pip install requests beautifulsoup4 playwright
       - run: python -m playwright install --with-deps chromium
-      - name: Run read-only inventory probe
-        run: python ngo_pilot/benchmark.py --out ngo-report.json
+      - name: Bounded single-source scan
+        env:
+          SOURCE_INDEX: ${{ matrix.source.index }}
+        run: |
+          mkdir -p results
+          printf '{"status":"partial","stop":"no_final_result_yet"}\n' > results/run-status.json
+          set +e
+          timeout --kill-after=10s 360s python -u -c 'import os; from ngo_pilot.benchmark import run_single; run_single(int(os.environ["SOURCE_INDEX"]), "results", 150)'
+          rc=$?
+          printf '{"exit_code":%d,"note":"If nonzero, inspect page checkpoints and do not treat as complete."}\n' "$rc" > results/run-status.json
+          exit "$rc"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ngo-inventory
-          path: ngo-report.json
+          name: ngo-${{ matrix.source.name }}
+          path: results/
           retention-days: 1
